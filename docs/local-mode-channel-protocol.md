@@ -28,6 +28,22 @@
 [EdgeSync] CHANNEL-SDK: handshake OK
 ```
 
+**REST 层确实没有历史消息接口**（逐个只读探测，非推测）：
+
+| 路径 | 结果 |
+|---|---|
+| `/v2/as/conversations/{id}/session` | 200，但 `sessionId`/`sandboxId`/`e2bEndpoint`/`link`/`token` **全为空** |
+| `/v2/as/conversations/{id}` | 200，仅元数据（name/status/workDir/hostId…），无消息 |
+| `/v2/as/conversations/{id}/messages` | 404 |
+| `/console/as/conversations/{id}/messages` | 404 |
+| `/v2/as/conversations/{id}/requests` | 404 |
+| `/v2/as/conversations/{id}/request-entries` | 404 |
+| `/api/session/messages` | 404 Route Not Found |
+
+所以手表端打开本机会话时，`loadHistory` → `linkOf` → `fetchSession(LOCAL)` 必然失败，
+异常被 `runCatching` 吞掉后历史列表空白。手机端对应的读取命令是
+`wb:conversations:requestEntries` / `get_page`（`LocalChannelHistoryPager`），同样走设备通道。
+
 ## 2. 完整链路
 
 1. **取凭证**：`POST /edge-cloud/credentials`
@@ -97,10 +113,26 @@
    {"channel": "executor:<电脑 deviceId>", "data": <envelope>}
    ```
 
-6. **信封加密/签名**（约 6498–6665 行）：
-   `AES-GCM-256`（32 字节密钥、12 字节 IV、128 位 tag，AAD 参与）+
-   `HMAC-SHA-256` 签名，密钥来自 `credentials.encryptionKeys` / `signingKeys`（按 scope 选）。
+6. **信封加密/签名**（约 6498–6696 行，确切规格）：
+
+   `serializeEnvelopeNoSig` 给出信封字段：
+   `v, msgId, partIndex, partTotal, eventId, seq?, ts, iv, ciphertext, tag,
+   keyVersion, senderDeviceId?, eventType?, enc?`，末尾附 `sig`。
+
+   - `AAD = utf8("msgId|partIndex|partTotal|keyVersion")` (`buildAAD`，6592 行)
+   - `AES-GCM-256`：32 字节密钥、12 字节 IV、128 位 tag；密文与 tag 分开 base64 存放
+   - `sig = base64(HMAC-SHA-256(signKey, serializeEnvelopeNoSig(env)))`
+   - 密钥按 channel scope 从 `credentials.encryptionKeys` / `signingKeys` 取，
+     用 `keyVersion` 标识版本
+
    这是手表端复刻的主要工作量，不能省略。
+
+**凭证接口已实测可用**（经桌面端 `wbipc` 的 `http.fetch` 转发，body 需放在 `body_b64`）：
+`POST /edge-cloud/credentials` 返回 `code:0`，字段为
+`connectToken`(297B)、`publishToken`(277B)、`subscriptionTokens`、`encryptionKeys`、
+`signingKeys`、`apisixPublishUrl`(47B)、`cfWsUrl`(43B)、`maxPayloadBytes`、`expiresIn`、
+`renewBefore`、`heartbeatIntervalMs`、`keyVersion`、`serverTimeMs`。
+即手表端实现所需的全部密钥与端点均可从官方通道取得，路径不存在鉴权障碍。
 
 7. **实时流**：桌面端 `publishMessageEvent`（约 131928 行）把 ACP `sessionUpdate`
    以 `acp_update` 形式回推；手机端对应 `LocalChannelRealtimeOwner` / `LocalChannelWbRealtime`。

@@ -149,6 +149,8 @@ data class UiState(
     val history: List<ChatMessage> = emptyList(),
     val historyLoading: Boolean = false,
     val historySyncFailed: Boolean = false,
+    /** 本机模式会话没有云端 ACP 接入点，历史消息需走设备通道，当前客户端尚未实现。 */
+    val historyUnsupported: Boolean = false,
     val historyBusy: Boolean = false,
     val artifactPreviews: Map<String, ArtifactPreview> = emptyMap(),
     // 工作区目录浏览
@@ -654,6 +656,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** 详情页复用实时连接，定期检查并恢复已断开的连接。 */
     private fun startHistoryWatcher(id: String) {
         historyJob?.cancel()
+        // 本机模式会话由桌面端 edge-sync 设备通道承载，没有云端 ACP 接入点；
+        // REST 层拿不到会话消息，不要再发起注定失败的重连轮询。
+        if (settings.execEnv == ExecEnv.LOCAL) {
+            _ui.update {
+                it.copy(historyLoading = false, historySyncFailed = false, historyUnsupported = true)
+            }
+            return
+        }
+        _ui.update { it.copy(historyUnsupported = false) }
         historyJob = viewModelScope.launch {
             var retryDelay = HISTORY_REFRESH_INTERVAL
             while (isActive && _ui.value.activeTaskId == id) {

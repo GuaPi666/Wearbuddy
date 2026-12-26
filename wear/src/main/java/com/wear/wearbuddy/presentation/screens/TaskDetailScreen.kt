@@ -268,6 +268,17 @@ private fun TaskConversation(
                 )
             }
 
+            if (state.historyUnsupported) item(key = "history-unsupported") {
+                Card(
+                    onClick = {},
+                    modifier = Modifier.fillMaxWidth(),
+                    transformation = null,
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainer
+                    )
+                ) { Text(s.localHistoryUnsupported, style = MaterialTheme.typography.bodySmall) }
+            }
+
             if (state.historySyncFailed) item(key = "history-sync") {
                 FilledTonalButton(onClick = actions::retryHistory, modifier = Modifier.fillMaxWidth(),
                     label = { Text(s.historyUnavailable) }, secondaryLabel = { Text(s.retry) })
