@@ -41,6 +41,7 @@ internal class ChannelClient(
 
     @Volatile private var socket: WebSocket? = null
     @Volatile private var connected = false
+    @Volatile private var heartbeat: Thread? = null
     @Volatile private var credentials: ChannelCredentials? = null
     private val connectLock = Any()
     private val credLock = Any()
@@ -53,6 +54,7 @@ internal class ChannelClient(
 
     /** 切换设备/环境或登录态变化时调用，清空凭证与连接，避免使用旧设备密钥。 */
     @Synchronized fun reset() {
+        stopHeartbeat()
         runCatching { socket?.close(1000, "environment changed") }
         socket = null
         connected = false
@@ -142,6 +144,12 @@ internal class ChannelClient(
             publish(creds, channel, userId, envelope)
             val raw = queue.poll(REPLY_TIMEOUT_SEC, TimeUnit.SECONDS)
                 ?: throw IllegalStateException("电脑端未响应，请确认电脑上的 WorkBuddy 已开启远程连接")
+            // 连接断开时由 [failAll] 投递错误帧，避免白等满 REPLY_TIMEOUT_SEC。
+            if (raw.startsWith("{\"__channelError\"")) {
+                throw IllegalStateException(
+                    JSONObject(raw).optString("__channelError").ifBlank { "设备通道已断开" }
+                )
+            }
             val frame = JSONObject(raw)
             val pub = frame.optJSONObject("push")?.optJSONObject("pub") ?: throw IllegalStateException("设备通道回包格式异常")
             val env = pub.optJSONObject("data") ?: throw IllegalStateException("设备通道回包缺少信封")
@@ -180,7 +188,9 @@ internal class ChannelClient(
             pendingCalls[id] = pending
             val connectFrame = JSONObject()
                 .put("id", id)
-                .put("connect", JSONObject().put("token", creds.connectToken))
+                .put("connect", JSONObject()
+                    .put("token", creds.connectToken)
+                    .put("name", "wear"))
                 .toString()
             val request = Request.Builder().url(creds.cfWsUrl).build()
             socket = http.newWebSocket(request, object : WebSocketListener() {
@@ -218,6 +228,8 @@ internal class ChannelClient(
             pending.error = error?.optString("message")?.takeIf { it.isNotBlank() }
                 ?: error?.optInt("code")?.let { "设备通道错误 code=$it" }
             pending.latch.countDown()
+            // connect 回包声明心跳间隔（实测 ping=25 秒），据此主动保活。
+            frame.optJSONObject("connect")?.let { startHeartbeat(it.optInt("ping", 25)) }
             return
         }
         val push = frame.optJSONObject("push")
@@ -226,15 +238,46 @@ internal class ChannelClient(
             pushQueues[channel]?.offer(line)
             return
         }
-        // Centrifugo 应用层心跳：收到空帧或 ping 时回 pong，避免被服务端断开。
-        if (frame.length() == 0 || frame.has("ping")) runCatching { ws.send("{\"pong\":{}}") }
+        // Centrifugo JSON 协议：空帧是服务端 ping，客户端回空帧；显式 ping 命令回 pong。
+        if (frame.length() == 0) runCatching { ws.send("{}") }
+        else if (frame.has("ping")) runCatching { ws.send("{\"pong\":{}}") }
+    }
+
+    /** 按服务端 connect 回包的 ping 间隔主动发应用层心跳，防止 25 秒后被判离线断开。 */
+    private fun startHeartbeat(pingSec: Int) {
+        stopHeartbeat()
+        val intervalMs = pingSec.coerceIn(5, 60) * 1000L
+        heartbeat = Thread {
+            while (!Thread.currentThread().isInterrupted && connected) {
+                try {
+                    Thread.sleep(intervalMs)
+                } catch (e: InterruptedException) {
+                    break
+                }
+                val ws = socket ?: break
+                if (!ws.send("{}")) break
+            }
+        }.apply {
+            isDaemon = true
+            name = "wb-channel-heartbeat"
+            start()
+        }
+    }
+
+    private fun stopHeartbeat() {
+        heartbeat?.interrupt()
+        heartbeat = null
     }
 
     private fun failAll(reason: String) {
         connected = false
         socket = null
+        stopHeartbeat()
         pendingCalls.values.forEach { it.error = reason; it.latch.countDown() }
         pendingCalls.clear()
+        // 正在等 reply 的请求立即失败，不要空等到超时才提示。
+        val err = JSONObject().put("__channelError", reason).toString()
+        pushQueues.values.forEach { it.offer(err) }
     }
 
     /** 发一条带 id 的 Centrifugo 命令并等待对应 reply。 */

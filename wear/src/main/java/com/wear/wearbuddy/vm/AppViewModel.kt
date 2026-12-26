@@ -149,6 +149,8 @@ data class UiState(
     val history: List<ChatMessage> = emptyList(),
     val historyLoading: Boolean = false,
     val historySyncFailed: Boolean = false,
+    /** 历史同步失败的真实原因（设备通道异常原文），用于排查而非笼统提示。 */
+    val historySyncError: String? = null,
     /** 本机模式会话没有云端 ACP 接入点，历史消息需走设备通道，当前客户端尚未实现。 */
     val historyBusy: Boolean = false,
     val artifactPreviews: Map<String, ArtifactPreview> = emptyMap(),
@@ -384,6 +386,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 replyDraft = "",
                 hasDraftChat = settings.hasDraftChat,
                 historySyncFailed = false,
+                historySyncError = null,
                 history = task?.messages.orEmpty().ifEmpty { listOf(outgoing) },
                 historyLoading = false,
                 historyBusy = task?.status == TaskStatus.WORKING,
@@ -402,6 +405,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 history = it.tasks.firstOrNull { task -> task.id == id }?.messages.orEmpty(),
                 historyLoading = true,
                 historySyncFailed = false,
+                historySyncError = null,
                 historyBusy = false,
                 replyDraft = "",
                 cloudModel = null
@@ -681,6 +685,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (!settings.isLoggedIn) return false
         val source = repo
         val result = withContext(Dispatchers.IO) { runCatching { source.loadHistory(id) } }
+        val reason = result.exceptionOrNull()?.message?.takeIf { it.isNotBlank() }
         _ui.update {
             if (source !== repo || it.activeTaskId != id) return@update it
             val current = it.activeTask
@@ -689,6 +694,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     ?: result.getOrNull()?.takeIf { rows -> rows.isNotEmpty() } ?: it.history,
                 historyLoading = false,
                 historySyncFailed = result.isFailure,
+                historySyncError = reason,
                 historyBusy = it.historyBusy && current?.status == TaskStatus.WORKING
             )
         }

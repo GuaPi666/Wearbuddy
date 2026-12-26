@@ -270,9 +270,13 @@ private fun TaskConversation(
 
             if (state.historySyncFailed) item(key = "history-sync") {
                 val local = state.execEnv == com.wear.wearbuddy.data.ExecEnv.LOCAL
+                // 本机模式把设备通道的真实异常显示出来，避免只看到笼统的「暂未同步」。
+                val detail = state.historySyncError?.take(120)
                 FilledTonalButton(onClick = actions::retryHistory, modifier = Modifier.fillMaxWidth(),
                     label = { Text(if (local) s.localHistoryUnavailable else s.historyUnavailable) },
-                    secondaryLabel = { Text(s.retry) })
+                    secondaryLabel = {
+                        Text(if (detail.isNullOrBlank()) s.retry else "$detail · ${s.retry}")
+                    })
             }
 
             task.error?.let { err ->
