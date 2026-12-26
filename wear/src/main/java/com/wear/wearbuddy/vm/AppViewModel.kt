@@ -150,7 +150,6 @@ data class UiState(
     val historyLoading: Boolean = false,
     val historySyncFailed: Boolean = false,
     /** 本机模式会话没有云端 ACP 接入点，历史消息需走设备通道，当前客户端尚未实现。 */
-    val historyUnsupported: Boolean = false,
     val historyBusy: Boolean = false,
     val artifactPreviews: Map<String, ArtifactPreview> = emptyMap(),
     // 工作区目录浏览
@@ -653,24 +652,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 详情页复用实时连接，定期检查并恢复已断开的连接。 */
+    /**
+     * 详情页定期检查并恢复消息：云上模式复用 ACP 长连接；本机模式没有云端接入点，
+     * 由 [com.wear.wearbuddy.data.ChannelClient] 走官方设备通道向电脑端拉历史，
+     * 因此轮询间隔放长，避免每条刷新都发一次通道命令。
+     */
     private fun startHistoryWatcher(id: String) {
         historyJob?.cancel()
-        // 本机模式会话由桌面端 edge-sync 设备通道承载，没有云端 ACP 接入点；
-        // REST 层拿不到会话消息，不要再发起注定失败的重连轮询。
-        if (settings.execEnv == ExecEnv.LOCAL) {
-            _ui.update {
-                it.copy(historyLoading = false, historySyncFailed = false, historyUnsupported = true)
-            }
-            return
-        }
-        _ui.update { it.copy(historyUnsupported = false) }
+        val interval = if (settings.execEnv == ExecEnv.LOCAL) LOCAL_HISTORY_REFRESH_INTERVAL
+        else HISTORY_REFRESH_INTERVAL
         historyJob = viewModelScope.launch {
-            var retryDelay = HISTORY_REFRESH_INTERVAL
+            var retryDelay = interval
             while (isActive && _ui.value.activeTaskId == id) {
                 if (foregroundNow) {
                     val synced = refreshHistoryOnce(id)
-                    retryDelay = if (synced) HISTORY_REFRESH_INTERVAL else (retryDelay * 2).coerceAtMost(30_000L)
+                    retryDelay = if (synced) interval else (retryDelay * 2).coerceAtMost(60_000L)
                 }
                 delay(retryDelay)
             }
@@ -1379,6 +1375,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     companion object {
         /** 详情页打开期间回拉历史的间隔。 */
         private const val HISTORY_REFRESH_INTERVAL = 3_000L
+        private const val LOCAL_HISTORY_REFRESH_INTERVAL = 30_000L
     }
 }
 

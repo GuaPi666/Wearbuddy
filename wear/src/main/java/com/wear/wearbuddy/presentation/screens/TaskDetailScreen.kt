@@ -268,20 +268,11 @@ private fun TaskConversation(
                 )
             }
 
-            if (state.historyUnsupported) item(key = "history-unsupported") {
-                Card(
-                    onClick = {},
-                    modifier = Modifier.fillMaxWidth(),
-                    transformation = null,
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainer
-                    )
-                ) { Text(s.localHistoryUnsupported, style = MaterialTheme.typography.bodySmall) }
-            }
-
             if (state.historySyncFailed) item(key = "history-sync") {
+                val local = state.execEnv == com.wear.wearbuddy.data.ExecEnv.LOCAL
                 FilledTonalButton(onClick = actions::retryHistory, modifier = Modifier.fillMaxWidth(),
-                    label = { Text(s.historyUnavailable) }, secondaryLabel = { Text(s.retry) })
+                    label = { Text(if (local) s.localHistoryUnavailable else s.historyUnavailable) },
+                    secondaryLabel = { Text(s.retry) })
             }
 
             task.error?.let { err ->

@@ -26,8 +26,8 @@ android {
         minSdk = 26
         targetSdk = 37
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 22
-        versionName = "1.0.21"
+        versionCode = 23
+        versionName = "1.0.22"
     }
 
     // Release 专用签名：手表侧载与覆盖升级需要固定签名
@@ -92,6 +92,8 @@ dependencies {
     implementation(libs.compose.ui.tooling)
     implementation(libs.guava)
     implementation(libs.play.services.wearable)
+    // 官方设备通道（Centrifugo WebSocket）：本机模式读取电脑会话历史/实时流
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
     // 列表/按钮的线性图标（Add / Send / Delete / Settings 等）
     implementation(libs.material.icons.extended)
     // viewModel() 组合函数

@@ -43,6 +43,18 @@ class CloudSettings(context: Context, val profileId: String = AccountStore.activ
         get() = prefs.getString(KEY_DEVICE_NAME, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_DEVICE_NAME, value.trim()).apply()
 
+    /**
+     * 手表自身在官方设备通道里的 deviceId。凭证签名与 `senderDeviceId` 都用它，
+     * 首次读取时生成并持久化，保证同一账号同一手表始终用同一个身份。
+     */
+    val channelDeviceId: String
+        get() = prefs.getString(KEY_CHANNEL_DEVICE_ID, "").orEmpty().ifBlank {
+            java.util.UUID.randomUUID().toString().also { prefs.edit().putString(KEY_CHANNEL_DEVICE_ID, it).apply() }
+        }
+
+    /** 手表在设备列表里显示的名字，仅用于凭证签发。 */
+    val channelDeviceName: String get() = "Wearbuddy"
+
     /** 当前执行目标；本地模式缺少 deviceId 时安全回落到云端。 */
     fun execContext(): ExecContext = if (execEnv == ExecEnv.LOCAL && selectedDeviceId.isNotBlank()) {
         ExecContext(ExecEnv.LOCAL, selectedDeviceId, selectedDeviceName)
@@ -242,6 +254,7 @@ class CloudSettings(context: Context, val profileId: String = AccountStore.activ
         private const val KEY_EXEC_ENV = "exec_env"
         private const val KEY_DEVICE_ID = "selected_device_id"
         private const val KEY_DEVICE_NAME = "selected_device_name"
+        private const val KEY_CHANNEL_DEVICE_ID = "channel_device_id"
         private const val KEY_LOGGED_IN = "logged_in"
         private const val KEY_ACCOUNT = "account_hint"
         private const val KEY_NICKNAME = "nickname"

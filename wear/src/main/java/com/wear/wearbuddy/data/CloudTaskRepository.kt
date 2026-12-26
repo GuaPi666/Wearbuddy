@@ -99,9 +99,15 @@ class CloudTaskRepository(private val settings: CloudSettings) : TaskRepository 
             startPolling(conversation.id)
             // create 里的 prompt 只用来生成会话标题，首轮指令必须通过 ACP session/prompt 下发。
             deliver(conversation.id) {
-                val session = sessionOf(conversation.id)
-                applyModel(conversation.id, session)
-                if (conversation.id !in stoppedIds) client.sendPrompt(session, prompt, attachments)
+                if (conversation.id in stoppedIds) return@deliver
+                if (settings.execContext().isLocal) {
+                    // 本机会话没有云端 ACP 接入点，首轮指令走官方设备通道下发到电脑端。
+                    client.channelClient.sendPrompt(conversation.id, prompt)
+                } else {
+                    val session = sessionOf(conversation.id)
+                    applyModel(conversation.id, session)
+                    client.sendPrompt(session, prompt, attachments)
+                }
             }
             conversation.id
         }
@@ -112,9 +118,13 @@ class CloudTaskRepository(private val settings: CloudSettings) : TaskRepository 
         updateTask(id) { it.copy(status = TaskStatus.WORKING, error = null, ask = null) }
         startPolling(id)
         deliver(id) {
-            val session = sessionOf(id)
-            applyModel(id, session)
-            client.sendPrompt(session, prompt, attachments)
+            if (settings.execContext().isLocal) {
+                client.channelClient.sendPrompt(id, prompt)
+            } else {
+                val session = sessionOf(id)
+                applyModel(id, session)
+                client.sendPrompt(session, prompt, attachments)
+            }
         }
     }
 
@@ -240,6 +250,10 @@ class CloudTaskRepository(private val settings: CloudSettings) : TaskRepository 
         setStopped(id, true)
         updateTask(id) { it.copy(status = TaskStatus.STOPPED, unread = false, ask = null) }
         scope.launch {
+            if (settings.execContext().isLocal) {
+                withContext(Dispatchers.IO) { runCatching { client.channelClient.cancel(id) } }
+                return@launch
+            }
             repeat(2) { attempt ->
                 if (runCatching { client.cancelTurn(sessionOf(id)) }.isSuccess) return@launch
                 if (attempt == 0) {
@@ -257,9 +271,13 @@ class CloudTaskRepository(private val settings: CloudSettings) : TaskRepository 
         updateTask(id) { it.copy(status = TaskStatus.WORKING, error = null) }
         startPolling(id)
         deliver(id) {
-            val session = sessionOf(id)
-            applyModel(id, session)
-            client.sendPrompt(session, prompt)
+            if (settings.execContext().isLocal) {
+                client.channelClient.sendPrompt(id, prompt)
+            } else {
+                val session = sessionOf(id)
+                applyModel(id, session)
+                client.sendPrompt(session, prompt)
+            }
         }
     }
 
@@ -315,6 +333,8 @@ class CloudTaskRepository(private val settings: CloudSettings) : TaskRepository 
         pollers.values.forEach { it.cancel() }
         pollers.clear()
         client.closeAllLinks()
+        // 设备通道凭证按 executor scope 签发，切换环境/电脑必须丢弃旧连接与密钥。
+        client.channelClient.reset()
         sessions.clear()
         handledAsks.clear()
         serverModels.clear()

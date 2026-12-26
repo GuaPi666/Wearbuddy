@@ -22,7 +22,7 @@ interface LocalizedStrings {
     val taskCompleteNotifications: String
     val taskCompleted: String
     val historyUnavailable: String
-    val localHistoryUnsupported: String
+    val localHistoryUnavailable: String
     val emptyTasks: String
     val notLoggedInHint: String
     val loginNow: String
@@ -238,7 +238,7 @@ private object ZhStrings : LocalizedStrings {
     override val taskCompleteNotifications = "任务完成通知"
     override val taskCompleted = "任务已完成"
     override val historyUnavailable = "会话暂未同步，正在重连"
-    override val localHistoryUnsupported = "电脑端会话消息走设备通道，当前版本暂不支持查看"
+    override val localHistoryUnavailable = "设备通道暂未同步电脑端消息"
     override val notLoggedInHint = "登录后即可下发云端任务"
     override val loginNow = "立即登录"
     override val statusThinking = "思考中"
@@ -452,7 +452,7 @@ private object EnStrings : LocalizedStrings {
     override val taskCompleteNotifications = "Task completion notifications"
     override val taskCompleted = "Task completed"
     override val historyUnavailable = "Chat not synced. Reconnecting…"
-    override val localHistoryUnsupported = "Desktop chat messages use the device channel; viewing them is not supported yet"
+    override val localHistoryUnavailable = "Desktop messages not synced over the device channel"
     override val notLoggedInHint = "Sign in to dispatch cloud tasks"
     override val loginNow = "Sign in"
     override val statusThinking = "Thinking"

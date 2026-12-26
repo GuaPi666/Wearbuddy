@@ -438,7 +438,41 @@ class WorkBuddyCloudClient(private val settings: CloudSettings) {
     }
 
     /** History replay shares the prompt connection, so live updates cannot be stolen by a second reader. */
-    fun loadHistory(id: String, session: Session? = null): List<ChatMessage> = linkOf(id, session).snapshot().messages
+    /**
+     * 云上模式走已加载的 ACP 长连接回放；本机模式会话没有云端接入点，
+     * 改由官方设备通道向电脑端请求 `wb:conversations:requestEntries`。
+     */
+    fun loadHistory(id: String, session: Session? = null): List<ChatMessage> {
+        val ctx = settings.execContext()
+        if (ctx.isLocal) return channelClient.requestEntries(id)
+        return linkOf(id, session).snapshot().messages
+    }
+
+    /** 官方设备通道客户端；本机模式专用，懒创建避免云上模式产生额外开销。 */
+    internal val channelClient: ChannelClient by lazy { ChannelClient(settings, this) }
+
+    /** `GET /console/accounts` 里当前登录账号的 uid，作为设备通道 userId。 */
+    internal fun channelUserId(): String? {
+        val accounts = callEnvelope("GET", "/console/accounts", null)?.optJSONArray("accounts") ?: return null
+        val entries = (0 until accounts.length()).mapNotNull { accounts.optJSONObject(it) }
+        val account = entries.firstOrNull { it.optBoolean("lastLogin") }
+            ?: entries.firstOrNull { it.optString("type") == "personal" }
+            ?: entries.firstOrNull() ?: return null
+        return account.optString("uid").takeIf { it.isNotBlank() && it != "null" }
+    }
+
+    /** `POST /edge-cloud/credentials`；显式申请目标电脑的 executor scope 才能拿到精确密钥。 */
+    internal fun fetchChannelCredentials(scopes: List<String>): ChannelCredentials? {
+        val uid = channelUserId() ?: return null
+        val body = JSONObject()
+            .put("userId", uid)
+            .put("deviceId", settings.channelDeviceId)
+            .put("clientType", CLIENT_TYPE_APP)
+            .put("deviceName", settings.channelDeviceName)
+            .put("useDefaultScopes", true)
+            .put("scopes", JSONArray(scopes))
+        return ChannelCredentials.parse(callEnvelope("POST", CHANNEL_CREDENTIALS_PATH, body))
+    }
 
     internal var onStreamChanged: ((String, AcpSnapshot) -> Unit)? = null
 
@@ -1466,6 +1500,9 @@ class WorkBuddyCloudClient(private val settings: CloudSettings) {
         )
         private const val SUBMITTED_FROM = "web"
         private const val CLIENT_PLATFORM = "web"
+        /** 设备通道合法 clientType：desktop / web / miniprogram / app；手表端取 app。 */
+        private const val CLIENT_TYPE_APP = "app"
+        private const val CHANNEL_CREDENTIALS_PATH = "/edge-cloud/credentials"
         private const val USAGE_PACK_LIMIT = 100
 
         private const val CONVERSATION_ORIGINS =

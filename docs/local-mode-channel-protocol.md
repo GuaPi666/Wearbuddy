@@ -147,17 +147,55 @@
 - 路径：`/im/api/channel/join`、`/conversation-sync/remotedesk/{alloc,start,stop,urlsign}`、
   `/conversation-sync/devices/{online,self,access-check,access-policy/peer,delete}`
 
-## 4. 后续实现清单（P0 → P2）
+## 4. 端到端实证（Python 原型，非推测）
 
-- **P0 凭证与发布**：实现 `POST /edge-cloud/credentials`，缓存并按 `renewBefore` 续期；
-  实现 AES-GCM + HMAC 信封编码；实现 `/cf-publish/api/publish` 发布
-  `device.active` 与 `wb:conversations:sendPrompt`。
-- **P1 实时流**：接入 `wss://www.workbuddy.cn/cf-connect/websocket`（Centrifugo JSON 协议），
-  用 `subscriptionTokens` 订阅回推 channel，解析 `acp_update` 并复用现有 `AcpSnapshot` 渲染。
-- **P2 完整命令面**：追问/停止/授权问答/历史分页/工作空间/模型切换，
-  对齐 `REMOTE_WB_METHOD_BINDINGS`；补齐 presence、重连、scope 续期与限流退避。
+`tools/channel_probe.py` 以手表身份走完整链路，结果：
 
-## 5. 真机验证前置
+1. `POST /edge-cloud/credentials`：
+   `clientType=app`、`deviceId=<手表 UUID>`、`useDefaultScopes=true`，
+   **必须显式传 `scopes=["executor:<电脑 deviceId>"]`**，否则 `encryptionKeys` 只有
+   `executor:#<uid>` 而没有目标电脑的精确 key，`getEncryptionKey` 查不到。
+   加了该 scope 后返回 8 个 scope（含 `reply:#<uid>`、`executor:<电脑 deviceId>`）与
+   `subscriptionTokens`（`convmsg:<uid>`、`user:<uid>:{conversations,devices,backendevent}` 等）。
+   实测值：`expiresIn=1800`、`renewBefore=120`、`heartbeatIntervalMs=30000`、
+   `maxPayloadBytes=49152`、`keyVersion=1`。
+2. `wss://www.workbuddy.cn/cf-connect/websocket`：`{"id":1,"connect":{"token":connectToken}}`
+   → `{"id":1,"connect":{"client":"...","version":"...","expires":true,"ttl":1799,"ping":25,"pong":true}}`。
+3. `{"id":2,"subscribe":{"channel":"reply:<requestId>#<uid>"}}` → `{}`（无需 subscription token）。
+4. 命令信封经 `POST /cf-publish/api/publish` 发布到 `executor:<电脑 deviceId>`：
+   返回 `200 {"result":{"offset":610,"epoch":"..."}}`。
+5. 桌面端回推 `{"push":{"channel":"reply:<requestId>#<uid>","pub":{"data":<envelope>}}}`，
+   HMAC 验签 + AES-GCM 解密成功，`wb:conversations:requestEntries` 返回真实历史：
+   `{"success":true,"channel":"...","result":{"requests":[...],"entries":[...],
+   "hasOlder":true,"totalRequests":3,"historyReady":true,"frameChars":70887,...}}`。
+   `requests[]` 的 `userMessage` / `assistantMessage.content[]` 才是消息正文
+   （`text` / `reasoning` / `tool` 块），`entries[]` 只是骨架索引。
+6. 以不存在的会话探测 `wb:conversations:sendPrompt`
+   （`args=[conversationId, [{"type":"text","text":...}], {emitUserMessage,_skipPromptDispatched,clientRequestId}]`）
+   返回 `{"success":false,"code":"INVOKE_FAILED","error":"Remote WB only supports local conversations: ..."}`，
+   证明命令已正确路由到 `localConversationMethod` 且参数形状被接受，未触发真实任务。
+
+**纯 HTTP publish 只能发命令、收不到结果**：回复只在 Centrifugo 的 `reply:` 频道推送，
+所以 WebSocket 是必需的最小实现。
+
+Centrifugo 帧为换行分隔 JSON：带 `id` 的是命令/回复；`{"push":{...}}` 是推送；
+空帧或 `{"ping":{}}` 需回 `{"pong":{}}`。
+
+## 5. 实现状态（1.0.22）
+
+- **已实现 P0**：`ChannelCredentials` / `ChannelEnvelope` / `ChannelClient` /
+  `LocalChannelHistory`；凭证获取与续期、Centrifugo 连接与 reply 订阅、信封加解密验签、
+  HTTP publish、`requestEntries` 历史投影；`loadHistory()` 按环境分流；切换环境清空凭证与连接。
+- **已实现 P1（部分）**：`wb:conversations:sendPrompt` / `cancel` send-only 下发，
+  接入 `dispatch` / `reply` / `retry` / `stop` 的本机模式分支。
+- **P2 待办**：
+  - 订阅 `convmsg:<uid>`（用 `subscriptionTokens`），解析 `acp_update` 增量并喂给 `AcpEvents`，
+    实现真正的逐字实时流；补 `device.active` / presence 与心跳。
+  - 授权问答、历史分页（`hasOlder` + `historyPosition`）、工作区文件、模型切换，
+    对齐 `REMOTE_WB_METHOD_BINDINGS`。
+  - 重连、限流退避、多包分片（`partTotal > 1`）与真机联调。
+
+## 6. 真机验证前置
 
 桌面端需开启「允许移动端连接此设备」（`remote-desktop` 扩展
 `/console/as/conversation-sync/devices/remote-view`），手表端登录同一账号，
