@@ -1,0 +1,68 @@
+name: Debug APK
+
+on:
+  push:
+    branches: ['**']
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: debug-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Keep the toolchain identical to .github/workflows/release.yml so a
+      # green debug build is a reliable signal for the signed release job.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Install SDK
+        run: sdkmanager "platforms;android-37.0" "build-tools;36.0.0"
+
+      # No signing secrets needed: debug builds use the auto-generated
+      # debug keystore, so forks and PRs can build this too.
+      - name: Test and build debug APK
+        run: bash ./gradlew :wear:testDebugUnitTest :wear:assembleDebug --console=plain
+
+      - name: Inspect APK
+        run: |
+          APK=wear/build/outputs/apk/debug/wear-debug.apk
+          test -s "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$APK" | head -3
+          sha256sum "$APK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Wearbuddy-debug-${{ github.sha }}
+          path: wear/build/outputs/apk/debug/wear-debug.apk
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload unit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report-${{ github.sha }}
+          path: wear/build/reports/tests/testDebugUnitTest/
+          retention-days: 14
+          if-no-files-found: ignore
