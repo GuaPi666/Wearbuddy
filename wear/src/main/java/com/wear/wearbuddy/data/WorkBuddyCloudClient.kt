@@ -212,12 +212,20 @@ class WorkBuddyCloudClient(private val settings: CloudSettings) {
         )
     }
 
-    /** 取会话接入点（长连接地址与用途令牌）。本机模式电脑空闲时 link 可能为空。 */
+    /**
+     * 取会话接入点（长连接地址与用途令牌）。
+     *
+     * 本机模式没有云端 ACP 接入点：官方手机端通过 edge-sync Channel SDK 向
+     * `executor:<deviceId>` 设备通道发布 `wb:conversations:sendPrompt` 并订阅实时流，
+     * 因此 `/v2/as/conversations/{id}/session` 对 `type=local` 会话返回的 link/token 恒为空。
+     * 当前版本可列出并创建本机会话，但实时发送仍需实现设备通道客户端，见
+     * `docs/local-mode-channel-protocol.md`。
+     */
     fun fetchSession(id: String, env: ExecEnv = settings.execEnv): Session {
         val data = callEnvelope("GET", "${apiRoot(env)}/conversations/${enc(id)}/session", null)
             ?: throw IllegalStateException("获取会话接入点失败")
         return parseSession(id, data) ?: throw IllegalStateException(
-            if (env == ExecEnv.LOCAL) "电脑端尚未就绪，请在电脑上打开 WorkBuddy 后重试"
+            if (env == ExecEnv.LOCAL) "电脑端会话走设备通道，手表暂不支持实时发送"
             else "会话接入点缺少 link/token"
         )
     }

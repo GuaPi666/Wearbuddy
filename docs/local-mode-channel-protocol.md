@@ -1,0 +1,133 @@
+# 本机模式设备通道协议调查（1.0.21 后续实现依据）
+
+> 结论先行：**官方「连接电脑」的实时发送不走 REST，也不走云端 ACP `session/prompt`**。
+> 手机端与桌面端通过 WorkBuddy 官方 `edge-cloud` / Channel SDK（Centrifugo）设备通道通信。
+> 1.0.21 已实现 REST 层（设备列表、本机会话、工作空间、环境切换），
+> 但**发送/追问/停止/实时流仍需实现下方通道客户端**。
+
+调查来源（均为本地只读）：
+
+- 官方手机端 `workbuddy-latest.apk` → `lib/arm64-v8a/libapp.so`（Dart AOT，`dae v0.1.17` 导出 `text/strings.txt`）
+- 桌面端 5.13.2：`app.asar.unpacked/resources/extensions/edge-sync/server/index.cjs`
+- 桌面端 5.13.2：`app.asar.unpacked/resources/extensions/remote-desktop/server/index.cjs`
+- 本地运行日志：`~/.workbuddy/logs/<date>/edge-sync.log`
+- 桌面端 `wbipc` 只读探测：`GET /v2/as/conversation-sync/devices/online` 等
+
+## 1. 为什么本机会话的 `link` / `token` 恒为空
+
+`GET /v2/as/conversations/{id}/session` 对 `type=local` 会话返回 200，但 `link`、`token` 为空。
+不是「电脑离线」，而是**本机会话本来就没有云端 ACP 沙箱接入点**：执行发生在用户电脑上，
+由桌面端 `edge-sync` 扩展接收命令并本地执行，实时结果通过设备通道回推。
+
+桌面端日志实证（`~/.workbuddy/logs/2026-12-26/edge-sync.log`）：
+
+```
+[EdgeSync] §5 LISTENING channel=executor:01872348-df19-430c-9dd1-ae5604275ed4 handlers=...
+[EdgeSync] CHANNEL-CREDS urls: apisixPublishUrl=https://www.workbuddy.cn/cf-publish/api/publish cfWsUrl=wss://www.workbuddy.cn/cf-connect/websocket
+[EdgeSync] CHANNEL-SDK: handshake starting userId=3cb12935-... deviceId=01872348-...
+[EdgeSync] CHANNEL-SDK: handshake OK
+```
+
+## 2. 完整链路
+
+1. **取凭证**：`POST /edge-cloud/credentials`
+   （`edge-sync/server/index.cjs` `fetchChannelCredentials`，约 129613 行）
+
+   ```json
+   {
+     "userId": "<账号 uid>",
+     "deviceId": "<本端设备 ID>",
+     "clientType": "desktop",       // 手表端应为移动端对应值
+     "deviceName": "<设备名>",
+     "useDefaultScopes": true,
+     "scopes": [],
+     "chSdkVersion": "<SDK 版本>",
+     "appVersion": "...",
+     "capabilities": {}
+   }
+   ```
+
+   响应关键字段（`mapToCredentials`，约 10619 行）：
+   `connectToken`、`publishToken`、`subscriptionTokens`、`encryptionKeys`、`signingKeys`、
+   `apisixPublishUrl`、`cfWsUrl`、`maxPayloadBytes`、`expiresIn`、`renewBefore`、
+   `heartbeatIntervalMs`、`keyVersion`、`serverTimeMs`。
+
+2. **建连**：`handshake({ userId, deviceId, clientType, fetchCredentials, ... })`
+   → 内部 `new Centrifuge(cfWsUrl, { token: connectToken, getToken })`
+   （约 21595 / 22598 行）。`clientType: "desktop"` 为桌面端；
+   移动端 SDK 另有 `wx-transport`（小程序 WebSocket 适配）。
+
+3. **命令通道**：桌面端订阅 `executor:<电脑 deviceId>`（约 132737 行）：
+
+   ```js
+   const channel = `executor:${deviceId}`;
+   client.subscribe(channel, (payload, meta) => { ... });
+   ```
+
+   `meta` 携带 `senderDeviceId`、`traceId`、`spanId`；`device.active` 要求
+   sender 是在线 `cloud` 设备（`consumeActivation`，约 130102 行）。
+
+4. **移动端实际发送命令**（约 131905 行注释，明确写出）：
+
+   > 远端发 prompt 有两条命令：executor `prompt.submit`，以及**移动端实际在用的
+   > `wb:conversations:sendPrompt`**（走 wb 通配透传，不经过任何 handler）。
+
+   `resolveSendPromptSessionId`（约 133495 行）给出信封形状：
+
+   ```json
+   { "type": "wb:conversations:sendPrompt", "args": ["<sessionId>", ...] }
+   ```
+
+   其余可用 `wb:` 方法见 `REMOTE_WB_METHOD_BINDINGS`（约 126440–126531 行），
+   例如 `wb:conversations:cancel`、`wb:conversations:requestEntries`、
+   `wb:conversations:rename`、`wb:conversations:configSetModel` 等。
+
+5. **HTTP publish 兜底**（无需实现 WebSocket 也能发命令）：
+   `publishEnvelopeToAPISIX` / `doSinglePublish`（约 7618 行）：
+
+   ```
+   POST https://www.workbuddy.cn/cf-publish/api/publish
+   Content-Type: application/json
+   X-Channel: executor:<电脑 deviceId>
+   X-Channel-Scope: <deriveChannelScope(channel)>
+   X-User-Id: <uid>
+   Authorization: Bearer <publishToken>
+   traceparent / X-B3-TraceId / X-B3-SpanId / X-B3-Sampled / x-trace-id
+
+   {"channel": "executor:<电脑 deviceId>", "data": <envelope>}
+   ```
+
+6. **信封加密/签名**（约 6498–6665 行）：
+   `AES-GCM-256`（32 字节密钥、12 字节 IV、128 位 tag，AAD 参与）+
+   `HMAC-SHA-256` 签名，密钥来自 `credentials.encryptionKeys` / `signingKeys`（按 scope 选）。
+   这是手表端复刻的主要工作量，不能省略。
+
+7. **实时流**：桌面端 `publishMessageEvent`（约 131928 行）把 ACP `sessionUpdate`
+   以 `acp_update` 形式回推；手机端对应 `LocalChannelRealtimeOwner` / `LocalChannelWbRealtime`。
+
+## 3. 手机端 APK 侧佐证（`libapp.so` 字符串）
+
+- 组件：`ChannelSdkService`、`LocalChannelPromptService`、`LocalChannelSendCoordinator`、
+  `LocalChannelRealtimeOwner`、`LocalChannelHistoryPager`、`ChannelDevicePresence`、`ChannelDeviceProber`
+- 命令：`device.active`、`prompt.submit`、`rosterSnapshot`、`hello` / `helloAck`、
+  `device.offline`、heartbeat
+- 头：`X-Channel-Device-Id`、`X-device-id-list`、`X-Device-Id`
+- 路径：`/im/api/channel/join`、`/conversation-sync/remotedesk/{alloc,start,stop,urlsign}`、
+  `/conversation-sync/devices/{online,self,access-check,access-policy/peer,delete}`
+
+## 4. 后续实现清单（P0 → P2）
+
+- **P0 凭证与发布**：实现 `POST /edge-cloud/credentials`，缓存并按 `renewBefore` 续期；
+  实现 AES-GCM + HMAC 信封编码；实现 `/cf-publish/api/publish` 发布
+  `device.active` 与 `wb:conversations:sendPrompt`。
+- **P1 实时流**：接入 `wss://www.workbuddy.cn/cf-connect/websocket`（Centrifugo JSON 协议），
+  用 `subscriptionTokens` 订阅回推 channel，解析 `acp_update` 并复用现有 `AcpSnapshot` 渲染。
+- **P2 完整命令面**：追问/停止/授权问答/历史分页/工作空间/模型切换，
+  对齐 `REMOTE_WB_METHOD_BINDINGS`；补齐 presence、重连、scope 续期与限流退避。
+
+## 5. 真机验证前置
+
+桌面端需开启「允许移动端连接此设备」（`remote-desktop` 扩展
+`/console/as/conversation-sync/devices/remote-view`），手表端登录同一账号，
+确认 `GET /v2/as/conversation-sync/devices/online` 返回的电脑 `onlineFlag=true`
+且 `devices/self?deviceId=...` 的 `remoteViewFlag=1`。
