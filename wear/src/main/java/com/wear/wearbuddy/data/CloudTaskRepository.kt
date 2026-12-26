@@ -19,8 +19,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * 云端任务数据源：手表脱离手机，直接调用 WorkBuddy「云上模式」。
- * 对话内容通过 ACP 实时更新；REST 轮询用于同步列表和恢复连接后的状态。
+ * WorkBuddy 官方通道任务数据源：支持「云上模式」与「连接电脑（本机模式）」。
+ * 手表脱离手机，直接调用官方接口；对话内容通过 ACP 实时更新，REST 轮询同步列表与状态。
+ * 切换执行环境时会断开旧环境的 ACP 连接与轮询，避免两端消息串用。
  */
 class CloudTaskRepository(private val settings: CloudSettings) : TaskRepository {
 
@@ -80,6 +81,9 @@ class CloudTaskRepository(private val settings: CloudSettings) : TaskRepository 
 
     override suspend fun dispatch(prompt: String, env: ExecEnv, attachments: List<Artifact>): String =
         withContext(Dispatchers.IO) {
+            if (env != settings.execContext().env) {
+                throw IllegalStateException("执行环境已切换，请重新发送")
+            }
             val model = currentModel()
             val conversation = client.createConversation(prompt, model)
             conversation.session?.let { sessions[conversation.id] = it }
@@ -87,7 +91,7 @@ class CloudTaskRepository(private val settings: CloudSettings) : TaskRepository 
                 id = conversation.id,
                 title = conversation.title ?: prompt,
                 status = TaskStatus.WORKING,
-                env = env,
+                env = conversation.env,
                 doneSteps = 0,
                 totalSteps = 0
             )
@@ -175,14 +179,14 @@ class CloudTaskRepository(private val settings: CloudSettings) : TaskRepository 
         val matches = client.listConversations(size = 50, title = title)
         _tasks.update { current ->
             val known = current.mapTo(mutableSetOf()) { it.id }
-            current + matches.filter { known.add(it.id) }.map { it.toTask(ExecEnv.CLOUD) }
+            current + matches.filter { known.add(it.id) }.map { it.toTask(settings.execEnv) }
         }
         matches.map { it.id }
     }
 
     internal suspend fun ensureConversation(id: String): Boolean = withContext(Dispatchers.IO) {
         if (_tasks.value.any { it.id == id }) return@withContext true
-        val task = client.getConversation(id)?.toTask(ExecEnv.CLOUD) ?: return@withContext false
+        val task = client.getConversation(id)?.toTask(settings.execEnv) ?: return@withContext false
         _tasks.update { list -> if (list.any { it.id == id }) list else list + task }
         true
     }
@@ -289,6 +293,38 @@ class CloudTaskRepository(private val settings: CloudSettings) : TaskRepository 
         } finally {
             refreshing.set(false)
         }
+    }
+
+    /** 查询同账号下已授权的在线设备（手机端「选择设备」同源接口）。 */
+    suspend fun listOnlineDevices(): List<RemoteDevice> =
+        withContext(Dispatchers.IO) { client.listOnlineDevices() }
+
+    /** 校验已选电脑的远程访问权限是否仍开启。 */
+    suspend fun isRemoteAccessAllowed(deviceId: String): Boolean =
+        withContext(Dispatchers.IO) { client.deviceRemoteAccessEnabled(deviceId) }
+
+    /** 查询已连接电脑上的工作空间。 */
+    suspend fun listLocalWorkdirs(): List<WorkBuddyCloudClient.RemoteWorkspace> =
+        withContext(Dispatchers.IO) { client.listLocalWorkdirs() }
+
+    /**
+     * 切换执行环境（云上 ↔ 连接电脑）：先切断旧环境的轮询和 ACP 长连接，
+     * 清空任务列表与本地状态，再按新环境重新拉取会话。
+     */
+    suspend fun switchEnvironment(env: ExecEnv) = withContext(Dispatchers.IO) {
+        pollers.values.forEach { it.cancel() }
+        pollers.clear()
+        client.closeAllLinks()
+        sessions.clear()
+        handledAsks.clear()
+        serverModels.clear()
+        stoppedIds.clear()
+        stoppedIds.addAll(settings.stoppedSessions)
+        _tasks.value = emptyList()
+        _connected.value = false
+        _cloudError.value = null
+        lastRefreshAt = 0L
+        refreshSessions()
     }
 
     // ---------- 内部 ----------
@@ -488,7 +524,7 @@ class CloudTaskRepository(private val settings: CloudSettings) : TaskRepository 
         val remoteIds = remote.map { it.id }.toSet()
         val localById = local.associateBy { it.id }
         val merged = remote.map { conversation ->
-            val r = conversation.toTask(ExecEnv.CLOUD)
+            val r = conversation.toTask(conversation.env)
             val l = localById[r.id] ?: return@map r
             val remoteStatus = TaskStates.parse(conversation.status)
             val keepStopped = r.id in stoppedIds || (l.status == TaskStatus.STOPPED && remoteStatus == TaskStatus.WORKING)
@@ -510,12 +546,14 @@ class CloudTaskRepository(private val settings: CloudSettings) : TaskRepository 
         val status = TaskStates.resolve(this.status.toTaskStatusOrNull() ?: TaskStatus.DONE, null, id in stoppedIds)!!
         return Task(
             id = id,
-            title = title ?: "云端任务",
+            title = title ?: if (env == ExecEnv.LOCAL) "电脑任务" else "云端任务",
             status = status,
             env = env,
             doneSteps = 0,
             totalSteps = 0,
-            error = if (status == TaskStatus.FAILED) "云端执行失败" else null,
+            error = if (status == TaskStatus.FAILED) {
+                if (env == ExecEnv.LOCAL) "电脑端执行失败" else "云端执行失败"
+            } else null,
             ask = if (status == TaskStatus.BLOCKED) ask else null,
             result = if (status == TaskStatus.DONE) cloudResult(this, null) else null
         )

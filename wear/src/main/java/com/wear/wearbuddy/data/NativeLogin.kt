@@ -311,6 +311,7 @@ class NativeLogin(private val settings: CloudSettings) {
         const val ALREADY_SIGNED_IN = 0
 
         private const val OIDC_ENTRY = "/console/accounts"
+        /** 登录探活固定走云上接口：此时尚未选择本机设备，且不依赖电脑在线状态。 */
         private const val SESSION_PROBE_PATH = "/console/as/conversations/?type=cloud&page=1&size=1"
 
         private const val AUTH_V2 = "/auth-v2/realms/copilot/signin"

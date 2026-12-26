@@ -36,6 +36,8 @@ import com.wear.wearbuddy.presentation.screens.CheckinScreen
 import com.wear.wearbuddy.presentation.screens.CloudToolScreen
 import com.wear.wearbuddy.presentation.screens.CloudToolsScreen
 import com.wear.wearbuddy.presentation.screens.ComposeScreen
+import com.wear.wearbuddy.presentation.screens.DevicesScreen
+import com.wear.wearbuddy.presentation.screens.ExecEnvScreen
 import com.wear.wearbuddy.presentation.screens.GrowthPlanScreen
 import com.wear.wearbuddy.presentation.screens.LoginScreen
 import com.wear.wearbuddy.presentation.screens.ModelPickerScreen
@@ -169,6 +171,8 @@ private fun OverlayScreen(overlay: Overlay, depth: Int, active: Boolean, onSwipe
                     Overlay.GrowthPlan -> GrowthPlanScreen(viewModel, edgeModifier)
                     Overlay.CloudTools -> CloudToolsScreen(viewModel, edgeModifier)
                     Overlay.Workspace -> WorkspaceScreen(viewModel, edgeModifier)
+                    Overlay.ExecEnvPicker -> ExecEnvScreen(viewModel, edgeModifier)
+                    Overlay.Devices -> DevicesScreen(viewModel, edgeModifier)
                     is CloudModule -> CloudToolScreen(overlay.destination, viewModel, edgeModifier, overlay.entry)
                 }
             }

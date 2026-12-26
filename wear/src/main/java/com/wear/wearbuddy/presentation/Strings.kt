@@ -200,6 +200,18 @@ interface LocalizedStrings {
     val storageData: String
     val clearCache: String
     val cacheCleared: String
+    // 执行环境（云端工作 / 连接电脑）
+    val execEnvTitle: String
+    val envCloud: String
+    val envCloudHint: String
+    val envLocal: String
+    val envLocalHint: String
+    val devicesTitle: String
+    val devicesEmpty: String
+    val deviceOnline: String
+    val deviceOffline: String
+    val refresh: String
+    val switchToCloud: String
     // 通用
     val back: String
     val cancel: String
@@ -403,6 +415,17 @@ private object ZhStrings : LocalizedStrings {
     override val storageData = "数据"
     override val clearCache = "清除缓存"
     override val cacheCleared = "缓存已清除"
+    override val execEnvTitle = "执行环境"
+    override val envCloud = "云端工作"
+    override val envCloudHint = "在云端沙箱执行任务"
+    override val envLocal = "连接电脑"
+    override val envLocalHint = "由已连接的电脑执行任务"
+    override val devicesTitle = "选择设备"
+    override val devicesEmpty = "未发现已授权的电脑，请在桌面端开启「允许移动端连接此设备」"
+    override val deviceOnline = "在线"
+    override val deviceOffline = "离线"
+    override val refresh = "刷新"
+    override val switchToCloud = "切换到云端工作"
     override val back = "返回"
     override val cancel = "取消"
     override val loading = "加载中…"
@@ -605,6 +628,17 @@ private object EnStrings : LocalizedStrings {
     override val storageData = "Data"
     override val clearCache = "Clear cache"
     override val cacheCleared = "Cache cleared"
+    override val execEnvTitle = "Execution mode"
+    override val envCloud = "Cloud"
+    override val envCloudHint = "Run tasks in cloud sandbox"
+    override val envLocal = "Connect to PC"
+    override val envLocalHint = "Run tasks on your computer"
+    override val devicesTitle = "Choose a device"
+    override val devicesEmpty = "No authorized PC found. Enable mobile connection in desktop WorkBuddy."
+    override val deviceOnline = "Online"
+    override val deviceOffline = "Offline"
+    override val refresh = "Refresh"
+    override val switchToCloud = "Switch to cloud"
     override val back = "Back"
     override val cancel = "Cancel"
     override val loading = "Loading…"

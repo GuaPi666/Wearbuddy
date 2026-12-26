@@ -27,6 +27,7 @@ import com.wear.wearbuddy.data.OfflineTaskRepository
 import com.wear.wearbuddy.data.Project
 import com.wear.wearbuddy.data.ProjectStore
 import com.wear.wearbuddy.data.RemoteAgent
+import com.wear.wearbuddy.data.RemoteDevice
 import com.wear.wearbuddy.data.RemoteModel
 import com.wear.wearbuddy.data.SandboxEntry
 import com.wear.wearbuddy.data.SessionExpiredException
@@ -94,6 +95,10 @@ sealed interface Overlay {
     data object GrowthPlan : Overlay
     data object CloudTools : Overlay
     data object Workspace : Overlay
+    /** 执行环境选择：云端工作 / 连接电脑。 */
+    data object ExecEnvPicker : Overlay
+    /** 已授权电脑列表（与手机端「选择设备」同源）。 */
+    data object Devices : Overlay
 }
 
 internal data class CloudModule(
@@ -158,6 +163,13 @@ data class UiState(
     val checkinLoading: Boolean = false,
     val checkinError: String? = null,
     val autoCheckin: Boolean = false,
+    // 执行环境（云上模式 / 连接电脑）
+    val execEnv: ExecEnv = ExecEnv.CLOUD,
+    val selectedDeviceId: String = "",
+    val selectedDeviceName: String = "",
+    val devices: List<RemoteDevice> = emptyList(),
+    val devicesLoading: Boolean = false,
+    val devicesError: String? = null,
     // 偏好设置
     val themeColor: String = CloudSettings.THEME_BLUE,
     val language: String = CloudSettings.LANG_ZH,
@@ -196,6 +208,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             ttsEnabled = settings.ttsEnabled,
             hapticsEnabled = settings.hapticsEnabled,
             autoCheckin = settings.autoCheckin,
+            execEnv = settings.execEnv,
+            selectedDeviceId = settings.selectedDeviceId,
+            selectedDeviceName = settings.selectedDeviceName,
             projects = projectStore.load()
         )
     private val _ui = MutableStateFlow(accountState())
@@ -246,6 +261,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 phone = settings.accountHint,
                 avatarUrl = "",
                 autoCheckin = settings.autoCheckin,
+                execEnv = settings.execEnv,
+                selectedDeviceId = settings.selectedDeviceId,
+                selectedDeviceName = settings.selectedDeviceName,
+                devices = emptyList(),
+                devicesError = null,
                 checkin = null,
                 checkinLoading = false,
                 checkinError = null,
@@ -337,7 +357,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun createChat(source: TaskRepository, origin: Overlay?, outgoing: ChatMessage) {
         val prompt = outgoing.text.ifBlank { outgoing.attachments.firstOrNull()?.name ?: "新任务" }
         val id = try {
-            source.dispatch(prompt, ExecEnv.CLOUD, outgoing.attachments)
+            source.dispatch(prompt, settings.execContext().env, outgoing.attachments)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1250,6 +1270,86 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val last = _ui.value.history.lastOrNull { it.role == ChatRole.ASSISTANT }?.text
         val spoken = last?.take(200) ?: "任务「${task.title}」已完成"
         speech.speak(spoken)
+    }
+
+    // ---------- 执行环境：云端工作 / 连接电脑 ----------
+
+    fun openExecEnvPicker() = _ui.update { it.copy(overlay = Overlay.ExecEnvPicker) }
+
+    fun openDevices() {
+        _ui.update { it.copy(overlay = Overlay.Devices) }
+        refreshDevices()
+    }
+
+    fun refreshDevices() {
+        val r = repo as? CloudTaskRepository ?: return
+        _ui.update { it.copy(devicesLoading = true, devicesError = null) }
+        viewModelScope.launch {
+            runCatching { r.listOnlineDevices() }
+                .onSuccess { list ->
+                    val computers = list.filter { it.isComputer }
+                    _ui.update {
+                        it.copy(
+                            devices = computers,
+                            devicesLoading = false,
+                            devicesError = if (computers.isEmpty())
+                                "未发现已授权的电脑，请在桌面端开启「允许移动端连接此设备」"
+                            else null
+                        )
+                    }
+                }
+                .onFailure { e ->
+                    _ui.update {
+                        it.copy(devicesLoading = false, devicesError = e.message ?: "获取设备列表失败")
+                    }
+                }
+        }
+    }
+
+    fun selectLocalDevice(device: RemoteDevice) {
+        if (!device.online) {
+            showToast("这台电脑当前离线")
+            return
+        }
+        val r = repo as? CloudTaskRepository ?: return
+        viewModelScope.launch {
+            _ui.update { it.copy(busy = true) }
+            val allowed = runCatching { r.isRemoteAccessAllowed(device.id) }.getOrDefault(true)
+            if (!allowed) {
+                _ui.update { it.copy(busy = false) }
+                showToast("电脑端未开启远程控制授权")
+                return@launch
+            }
+            settings.selectLocalDevice(device)
+            switchExecEnv(ExecEnv.LOCAL)
+        }
+    }
+
+    fun useCloudEnv() {
+        settings.useCloud()
+        viewModelScope.launch { switchExecEnv(ExecEnv.CLOUD) }
+    }
+
+    private suspend fun switchExecEnv(env: ExecEnv) {
+        val r = repo as? CloudTaskRepository
+        if (r == null) {
+            closeOverlay()
+            return
+        }
+        _ui.update { it.copy(busy = true) }
+        runCatching { r.switchEnvironment(env) }
+            .onFailure { e -> showToast(e.message ?: "切换执行环境失败") }
+        _ui.update {
+            it.copy(
+                busy = false,
+                execEnv = settings.execEnv,
+                selectedDeviceId = settings.selectedDeviceId,
+                selectedDeviceName = settings.selectedDeviceName,
+                hasDraftChat = settings.hasDraftChat,
+                pinnedIds = settings.pinnedSessions
+            )
+        }
+        closeOverlay()
     }
 
     fun showToast(text: String) {

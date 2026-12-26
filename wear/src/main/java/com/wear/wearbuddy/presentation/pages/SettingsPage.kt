@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Apps
+import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.runtime.Composable
@@ -164,6 +165,16 @@ internal fun SettingsContent(state: UiState, actions: AppViewModel, modifier: Mo
                     )
                 }
                 item { Preference(if (state.language == "zh") "账号管理" else "Accounts", { actions.openAccounts() }, icon = Icons.Rounded.Person) }
+                item {
+                    Preference(
+                        label = s.execEnvTitle,
+                        onClick = { actions.openExecEnvPicker() },
+                        icon = Icons.Rounded.Computer,
+                        value = if (state.execEnv == com.wear.wearbuddy.data.ExecEnv.LOCAL)
+                            state.selectedDeviceName.ifBlank { s.envLocal }
+                        else s.envCloud
+                    )
+                }
                 // 版本（套餐）框
                 item {
                     PlanCard(

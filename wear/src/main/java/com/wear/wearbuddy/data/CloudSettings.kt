@@ -27,6 +27,44 @@ class CloudSettings(context: Context, val profileId: String = AccountStore.activ
         get() = prefs.getBoolean(KEY_LOGGED_IN, false)
         set(value) = prefs.edit().putBoolean(KEY_LOGGED_IN, value).apply()
 
+    /** 当前执行环境：默认云上模式；用户连接电脑后切为 [ExecEnv.LOCAL]。 */
+    var execEnv: ExecEnv
+        get() = runCatching { ExecEnv.valueOf(prefs.getString(KEY_EXEC_ENV, ExecEnv.CLOUD.name).orEmpty()) }
+            .getOrDefault(ExecEnv.CLOUD)
+        set(value) = prefs.edit().putString(KEY_EXEC_ENV, value.name).apply()
+
+    /** 已选电脑的官方 deviceId（与桌面端 `~/.workbuddy/device-id` 一致）。 */
+    var selectedDeviceId: String
+        get() = prefs.getString(KEY_DEVICE_ID, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_DEVICE_ID, value.trim()).apply()
+
+    /** 已选电脑的显示名，仅用于界面展示。 */
+    var selectedDeviceName: String
+        get() = prefs.getString(KEY_DEVICE_NAME, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_DEVICE_NAME, value.trim()).apply()
+
+    /** 当前执行目标；本地模式缺少 deviceId 时安全回落到云端。 */
+    fun execContext(): ExecContext = if (execEnv == ExecEnv.LOCAL && selectedDeviceId.isNotBlank()) {
+        ExecContext(ExecEnv.LOCAL, selectedDeviceId, selectedDeviceName)
+    } else {
+        ExecContext(ExecEnv.CLOUD)
+    }
+
+    /** 选中一台在线电脑作为本机模式的执行目标。 */
+    fun selectLocalDevice(device: RemoteDevice) {
+        selectedDeviceId = device.id
+        selectedDeviceName = device.label
+        execEnv = ExecEnv.LOCAL
+    }
+
+    /** 切回云上模式；保留上次选中的设备以便重新连接。 */
+    fun useCloud() {
+        execEnv = ExecEnv.CLOUD
+    }
+
+    /** 偏好作用域：云上模式保持旧 key 兼容，本机模式按设备隔离。 */
+    private fun scopeKey(prefix: String): String = scopeKey(prefix, baseUrl, accountHint, execContext())
+
     /** 登录账号提示（手机号），仅用于界面展示。 */
     var accountHint: String
         get() = prefs.getString(KEY_ACCOUNT, "").orEmpty()
@@ -40,19 +78,19 @@ class CloudSettings(context: Context, val profileId: String = AccountStore.activ
     /** 已登录且本机确实还留着凭据，才算真正可用。 */
     val isLoggedIn: Boolean get() = loggedIn && cookies.hasAny()
 
-    /** 置顶按站点和账号隔离，仅保存在手表上。 */
+    /** 置顶按站点、账号、执行环境隔离，仅保存在手表上。 */
     var pinnedSessions: Set<String>
-        get() = prefs.getStringSet("session_pins:${baseUrl}:${accountHint}", emptySet()).orEmpty().toSet()
-        set(value) = prefs.edit().putStringSet("session_pins:${baseUrl}:${accountHint}", value).apply()
+        get() = prefs.getStringSet(scopeKey("session_pins"), emptySet()).orEmpty().toSet()
+        set(value) = prefs.edit().putStringSet(scopeKey("session_pins"), value).apply()
 
-    /** Keep explicit stops across process restarts, scoped to the current account and site. */
+    /** Keep explicit stops across process restarts, scoped to the current account, site and env. */
     var stoppedSessions: Set<String>
-        get() = prefs.getStringSet("session_stops:${baseUrl}:${accountHint}", emptySet()).orEmpty().toSet()
-        set(value) = prefs.edit().putStringSet("session_stops:${baseUrl}:${accountHint}", value.toSet()).apply()
+        get() = prefs.getStringSet(scopeKey("session_stops"), emptySet()).orEmpty().toSet()
+        set(value) = prefs.edit().putStringSet(scopeKey("session_stops"), value.toSet()).apply()
 
     var hasDraftChat: Boolean
-        get() = prefs.getBoolean("empty_chat:${baseUrl}:${accountHint}", false)
-        set(value) = prefs.edit().putBoolean("empty_chat:${baseUrl}:${accountHint}", value).apply()
+        get() = prefs.getBoolean(scopeKey("empty_chat"), false)
+        set(value) = prefs.edit().putBoolean(scopeKey("empty_chat"), value).apply()
 
     /** 当前选用的模型 ID（空表示用云端默认）。 */
     var selectedModel: String
@@ -96,8 +134,8 @@ class CloudSettings(context: Context, val profileId: String = AccountStore.activ
 
     /** 退出后同一个本机档案可能换手机号登录，自动签到只对主动开启的账号生效。 */
     var autoCheckin: Boolean
-        get() = prefs.getBoolean("auto_checkin:${baseUrl}:${accountHint}", false)
-        set(value) = prefs.edit().putBoolean("auto_checkin:${baseUrl}:${accountHint}", value).apply()
+        get() = prefs.getBoolean(scopeKey("auto_checkin"), false)
+        set(value) = prefs.edit().putBoolean(scopeKey("auto_checkin"), value).apply()
 
     /** 官方登录页地址（auth-v2 链路，实测能收到短信的就是这一个）。 */
     fun loginPageUrl(): String {
@@ -121,6 +159,9 @@ class CloudSettings(context: Context, val profileId: String = AccountStore.activ
             .putBoolean(KEY_LOGGED_IN, false)
             .putString(KEY_ACCOUNT, "")
             .putString(KEY_NICKNAME, "")
+            .putString(KEY_EXEC_ENV, ExecEnv.CLOUD.name)
+            .putString(KEY_DEVICE_ID, "")
+            .putString(KEY_DEVICE_NAME, "")
             .apply()
     }
 
@@ -198,6 +239,9 @@ class CloudSettings(context: Context, val profileId: String = AccountStore.activ
         const val FONT_LARGE = "large"
 
         private const val KEY_BASE_URL = "base_url"
+        private const val KEY_EXEC_ENV = "exec_env"
+        private const val KEY_DEVICE_ID = "selected_device_id"
+        private const val KEY_DEVICE_NAME = "selected_device_name"
         private const val KEY_LOGGED_IN = "logged_in"
         private const val KEY_ACCOUNT = "account_hint"
         private const val KEY_NICKNAME = "nickname"
@@ -210,5 +254,14 @@ class CloudSettings(context: Context, val profileId: String = AccountStore.activ
         private const val KEY_FONT_SCALE = "font_scale"
         private const val KEY_TTS = "tts_enabled"
         private const val KEY_HAPTICS = "haptics_enabled"
+
+        /** 纯函数形式，便于 JVM 单测验证云上旧 key 兼容与本机设备隔离。 */
+        internal fun scopeKey(
+            prefix: String,
+            baseUrl: String,
+            accountHint: String,
+            ctx: ExecContext
+        ): String = if (!ctx.isLocal) "$prefix:${baseUrl}:${accountHint}"
+        else "$prefix:${baseUrl}:${accountHint}:local:${ctx.deviceId}"
     }
 }

@@ -16,15 +16,22 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * WorkBuddy「云上模式」客户端。端点与信封取自 web 端（workbuddy.cn/app）前端 bundle，
+ * WorkBuddy 官方通道客户端，同时支持「云上模式」与「连接电脑（本机模式）」。
+ * 端点与信封取自 web 端（workbuddy.cn/app）前端 bundle 及官方移动端 APK，
  * 统一信封：`{code, msg, data}`，`code == 0`（或缺省）为成功。
  *
- * 链路：
+ * 云上模式链路：
  *  1. 下达任务   POST {base}/console/as/conversations/ body `{prompt, model, plugins[]}`
  *  2. 取接入点   GET  {base}/console/as/conversations/{id}/session
  *  3. 看进度     GET  {base}/console/as/conversations/{id}（状态兜底轮询）
  *  4. 下发/追问  ACP：GET `link`（Accept: text/event-stream）取响应头 `Acp-Connection-Id`，
  *                再 POST JSON-RPC 2.0 `session/prompt`；中断用 `session/cancel`。
+ *
+ * 本机模式（与手机端同一官方通道、同一账号）：
+ *  - 设备列表   GET  {base}/v2/as/conversation-sync/devices/online
+ *  - 会话列表   GET  {base}/v2/as/conversations/?type=local&page=1&size=N
+ *  - 工作空间   GET  {base}/v2/as/workdir/list
+ *  - 取接入点   GET  {base}/v2/as/conversations/{id}/session（电脑空闲时 link 可能为空）
  */
 class WorkBuddyCloudClient(private val settings: CloudSettings) {
 
@@ -52,13 +59,21 @@ class WorkBuddyCloudClient(private val settings: CloudSettings) {
         val session: Session? = null,
         val model: String? = null,
         val artifacts: List<Artifact> = emptyList(),
-        val ask: AskQuestion? = null
+        val ask: AskQuestion? = null,
+        val env: ExecEnv = ExecEnv.CLOUD
+    )
+
+    data class RemoteWorkspace(
+        val path: String,
+        val lastUsedAtMs: Long = 0L,
+        val convCount: Int = 0,
+        val deviceId: String = ""
     )
 
     // ---------- 登录态 ----------
 
     fun probe(): Boolean = runCatching {
-        callEnvelope("GET", "/console/as/conversations/?type=cloud&page=1&size=1", null)
+        callEnvelope("GET", conversationListPath(settings.execContext(), 1), null)
     }.getOrNull() != null
 
     data class AccountProfile(val nickname: String, val avatarUrl: String)
@@ -125,8 +140,46 @@ class WorkBuddyCloudClient(private val settings: CloudSettings) {
 
     // ---------- 会话 ----------
 
+    // ---------- 设备与工作空间（官方「连接电脑」） ----------
+
+    /** 同账号下已授权的在线设备，对应手机端「选择设备」面板。 */
+    fun listOnlineDevices(): List<RemoteDevice> {
+        val data = callEnvelope("GET", "/v2/as/conversation-sync/devices/online", null) ?: return emptyList()
+        val array = data.optJSONArray("devices") ?: return emptyList()
+        return (0 until array.length()).mapNotNull { i -> parseDevice(array.optJSONObject(i)) }
+    }
+
+    /** 校验本机模式授权是否仍有效（桌面端撤销连接后返回 remoteViewFlag=0 或错误）。 */
+    fun deviceRemoteAccessEnabled(deviceId: String): Boolean {
+        val data = callEnvelope(
+            "GET",
+            "/v2/as/conversation-sync/devices/self?deviceId=${enc(deviceId)}",
+            null
+        ) ?: return false
+        return data.optInt("remoteViewFlag", 0) != 0
+    }
+
+    /** 已连接电脑上的工作空间列表。 */
+    fun listLocalWorkdirs(): List<RemoteWorkspace> {
+        val data = callEnvelope("GET", "/v2/as/workdir/list", null) ?: return emptyList()
+        val array = data.optJSONArray("workdirs") ?: return emptyList()
+        return (0 until array.length()).mapNotNull { i ->
+            val o = array.optJSONObject(i) ?: return@mapNotNull null
+            val path = o.optString("workDir").ifBlank { o.optString("path") }
+            if (path.isBlank()) null else RemoteWorkspace(
+                path = path,
+                lastUsedAtMs = o.optLong("lastUsedAt", 0L),
+                convCount = o.optInt("convCount", 0),
+                deviceId = o.optString("deviceId")
+            )
+        }
+    }
+
+    // ---------- 会话 ----------
+
     /** 下达任务：创建会话并可直接下发首轮 prompt。 */
     fun createConversation(prompt: String, model: String = DEFAULT_MODEL): RemoteConversation {
+        val ctx = settings.execContext()
         val plugins = JSONArray().put(
             JSONObject().put("name", "weixinpay").put("marketplace", "codebuddy-builtin")
         )
@@ -134,7 +187,19 @@ class WorkBuddyCloudClient(private val settings: CloudSettings) {
             .put("prompt", prompt.take(TITLE_LIMIT))
             .put("model", model)
             .put("plugins", plugins)
-        val data = callEnvelope("POST", "/console/as/conversations/", body)
+        if (ctx.isLocal) {
+            // 本机模式由服务端按 hostId 将任务路由到已连接的桌面端。
+            body.put("type", "local")
+                .put("hostId", ctx.deviceId)
+                .put("sourceDeviceId", ctx.deviceId)
+                .put(
+                    "clientContext",
+                    JSONObject()
+                        .put("hostId", ctx.deviceId)
+                        .put("sourceDeviceId", ctx.deviceId)
+                )
+        }
+        val data = callEnvelope("POST", apiRoot(ctx.env) + "/conversations/", body)
             ?: throw IllegalStateException("下达任务失败：响应缺少 data")
         val id = data.optString("id").ifBlank { data.optString("conversationId") }
         if (id.isBlank()) throw IllegalStateException("下达任务失败：响应缺少会话 ID")
@@ -142,60 +207,71 @@ class WorkBuddyCloudClient(private val settings: CloudSettings) {
             id = id,
             title = prompt.take(TITLE_LIMIT),
             status = "RUNNING",
-            session = parseSession(id, data.optJSONObject("session"))
+            session = parseSession(id, data.optJSONObject("session")),
+            env = ctx.env
         )
     }
 
-    /** 取会话接入点（长连接地址与用途令牌）。 */
-    fun fetchSession(id: String): Session {
-        val data = callEnvelope("GET", "/console/as/conversations/${enc(id)}/session", null)
+    /** 取会话接入点（长连接地址与用途令牌）。本机模式电脑空闲时 link 可能为空。 */
+    fun fetchSession(id: String, env: ExecEnv = settings.execEnv): Session {
+        val data = callEnvelope("GET", "${apiRoot(env)}/conversations/${enc(id)}/session", null)
             ?: throw IllegalStateException("获取会话接入点失败")
-        return parseSession(id, data) ?: throw IllegalStateException("会话接入点缺少 link/token")
+        return parseSession(id, data) ?: throw IllegalStateException(
+            if (env == ExecEnv.LOCAL) "电脑端尚未就绪，请在电脑上打开 WorkBuddy 后重试"
+            else "会话接入点缺少 link/token"
+        )
     }
 
     /** 查会话详情（轮询用）。 */
-    fun getConversation(id: String): RemoteConversation? {
-        val data = callEnvelope("GET", "/console/as/conversations/${enc(id)}", null) ?: return null
-        return parseConversation(data, data.toString())
+    fun getConversation(id: String, env: ExecEnv = settings.execEnv): RemoteConversation? {
+        val data = callEnvelope("GET", "${apiRoot(env)}/conversations/${enc(id)}", null) ?: return null
+        return parseConversation(data, data.toString())?.copy(env = env)
     }
 
-    /** 会话列表（云上模式）。 */
+    /** 会话列表：云上模式按 type=cloud，本机模式按 type=local。 */
     fun listConversations(size: Int = 30, title: String = ""): List<RemoteConversation> {
-        val sort = try {
-            URLEncoder.encode("""{"orderBy":"updatedAt","order":"desc"}""", "UTF-8")
-        } catch (e: Exception) {
-            "%7B%22orderBy%22%3A%22updatedAt%22%2C%22order%22%3A%22desc%22%7D"
-        }
-        val origins = URLEncoder.encode(CONVERSATION_ORIGINS, "UTF-8")
+        val ctx = settings.execContext()
         val titleFilter = if (title.isBlank()) "" else "&title=${enc(title)}"
-        val path = "/console/as/conversations/?type=cloud&page=1&size=$size" +
-            "&conversationOrigin=$origins&sort=$sort$titleFilter"
+        val path = if (ctx.isLocal) {
+            "/v2/as/conversations/?type=local&page=1&size=$size$titleFilter"
+        } else {
+            val sort = try {
+                URLEncoder.encode("""{"orderBy":"updatedAt","order":"desc"}""", "UTF-8")
+            } catch (e: Exception) {
+                "%7B%22orderBy%22%3A%22updatedAt%22%2C%22order%22%3A%22desc%22%7D"
+            }
+            val origins = URLEncoder.encode(CONVERSATION_ORIGINS, "UTF-8")
+            "/console/as/conversations/?type=cloud&page=1&size=$size" +
+                "&conversationOrigin=$origins&sort=$sort$titleFilter"
+        }
         val data = callEnvelope("GET", path, null) ?: return emptyList()
         val array = data.optJSONArray("conversations") ?: return emptyList()
-        return (0 until array.length()).mapNotNull { i -> parseConversation(array.optJSONObject(i)) }
+        return (0 until array.length()).mapNotNull { i ->
+            parseConversation(array.optJSONObject(i))?.copy(env = ctx.env)
+        }
     }
 
-    fun renameConversation(id: String, title: String) {
-        toolMutation("POST", "/console/as/conversations/${segment(id)}", JSONObject().put("title", title))
+    fun renameConversation(id: String, title: String, env: ExecEnv = settings.execEnv) {
+        toolMutation("POST", "${apiRoot(env)}/conversations/${segment(id)}", JSONObject().put("title", title))
     }
 
-    fun archiveConversation(id: String) {
-        callEnvelope("POST", "/console/as/conversations/${enc(id)}/archive", null)
+    fun archiveConversation(id: String, env: ExecEnv = settings.execEnv) {
+        callEnvelope("POST", "${apiRoot(env)}/conversations/${enc(id)}/archive", null)
     }
 
-    fun deleteConversation(id: String) {
+    fun deleteConversation(id: String, env: ExecEnv = settings.execEnv) {
         callEnvelope(
             "POST",
-            "/console/as/conversations/${enc(id)}/delete",
+            "${apiRoot(env)}/conversations/${enc(id)}/delete",
             JSONObject().put("id", id)
         )
     }
 
     /** 官方会话置顶 / 取消置顶接口（服务端不支持时忽略，配合手表本机置顶状态生效）。 */
-    fun pinConversation(id: String, pinned: Boolean) {
+    fun pinConversation(id: String, pinned: Boolean, env: ExecEnv = settings.execEnv) {
         val action = if (pinned) "pin" else "unpin"
         runCatching {
-            callEnvelope("POST", "/console/as/conversations/${enc(id)}/$action", JSONObject().put("id", id))
+            callEnvelope("POST", "${apiRoot(env)}/conversations/${enc(id)}/$action", JSONObject().put("id", id))
         }
     }
 
@@ -207,7 +283,7 @@ class WorkBuddyCloudClient(private val settings: CloudSettings) {
         val directShare = runCatching {
             callEnvelope(
                 "POST",
-                "/console/as/conversations/${enc(id)}/share",
+                "${apiRoot(settings.execEnv)}/conversations/${enc(id)}/share",
                 JSONObject().put("id", id).put("conversationId", id)
             )
         }.getOrNull()
@@ -900,6 +976,11 @@ class WorkBuddyCloudClient(private val settings: CloudSettings) {
             setRequestProperty(REQUEST_ID_HEADER, nextRequestId())
             setRequestProperty("X-Submitted-From", SUBMITTED_FROM)
             setRequestProperty("X-Client-Platform", CLIENT_PLATFORM)
+            // 本机模式：按官方移动端使用的设备头把请求路由到已选电脑。
+            settings.execContext().deviceId?.let { deviceId ->
+                setRequestProperty("X-Device-Id", deviceId)
+                setRequestProperty("X-Channel-Device-Id", deviceId)
+            }
             if (productCode) setRequestProperty("X-Product-Code", "workbuddy")
             if (body != null) {
                 doOutput = true
@@ -1297,6 +1378,8 @@ class WorkBuddyCloudClient(private val settings: CloudSettings) {
 
     private fun base() = settings.baseUrl.trimEnd('/').ifBlank { CloudSettings.DEFAULT_BASE_URL }
 
+    private fun apiRoot(env: ExecEnv) = if (env == ExecEnv.LOCAL) "/v2/as" else "/console/as"
+
     private fun normalizeLink(link: String) = link.replace(Regex("^http://"), "https://")
 
     private fun enc(raw: String) = URLEncoder.encode(raw, "UTF-8")
@@ -1304,6 +1387,27 @@ class WorkBuddyCloudClient(private val settings: CloudSettings) {
     private fun nextRequestId() = "wb-watch-${requestSeq.incrementAndGet()}"
 
     companion object {
+        /** 探活用的会话列表路径；按执行环境区分，供单测直接验证。 */
+        internal fun conversationListPath(ctx: ExecContext, size: Int): String =
+            if (ctx.isLocal) "/v2/as/conversations/?type=local&page=1&size=$size"
+            else "/console/as/conversations/?type=cloud&page=1&size=$size"
+
+        /** 解析 `/v2/as/conversation-sync/devices/online` 的单条设备记录。 */
+        internal fun parseDevice(o: JSONObject?): RemoteDevice? {
+            if (o == null) return null
+            val id = o.optString("deviceId").ifBlank { o.optString("device_id") }
+            if (id.isBlank()) return null
+            return RemoteDevice(
+                id = id,
+                displayName = o.optString("displayName").ifBlank { o.optString("name") },
+                deviceType = o.optString("deviceType").ifBlank { "local" },
+                online = o.optBoolean("onlineFlag", o.optBoolean("online", false)),
+                lastSeenAtMs = o.optLong("lastSeenAtMs", 0L),
+                appVersion = o.optString("appVersion").takeIf { it.isNotBlank() },
+                remoteViewFlag = o.optInt("remoteViewFlag", 0)
+            )
+        }
+
         /** 兜底模型：账号没有显式选择时使用（官方端默认）。 */
         const val DEFAULT_MODEL = "hy4-preview"
 

@@ -20,6 +20,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Archive
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
@@ -102,6 +104,7 @@ fun TasksPage(actions: AppViewModel, modifier: Modifier = Modifier) {
             state = state,
             onNew = actions::openNewChat,
             onOpen = actions::openTask,
+            onOpenExecEnv = actions::openExecEnvPicker,
             onLongPressTask = { task -> selectedTaskId = task.id }
         )
 
@@ -184,6 +187,7 @@ internal fun ConversationList(
     state: UiState,
     onNew: () -> Unit,
     onOpen: (String) -> Unit,
+    onOpenExecEnv: () -> Unit,
     modifier: Modifier = Modifier,
     onLongPressTask: ((Task) -> Unit)? = null
 ) {
@@ -210,6 +214,29 @@ internal fun ConversationList(
                 ) {
                     Text(s.tabTasks, color = Color.White)
                 }
+            }
+            item(key = "env") {
+                val isLocal = state.execEnv == com.wear.wearbuddy.data.ExecEnv.LOCAL
+                Button(
+                    onClick = { haptic(); onOpenExecEnv() },
+                    modifier = Modifier.fillMaxWidth().transformedHeight(this, transformation),
+                    transformation = SurfaceTransformation(transformation),
+                    colors = ButtonDefaults.filledTonalButtonColors(),
+                    icon = {
+                        Icon(
+                            if (isLocal) Icons.Rounded.Computer else Icons.Rounded.Cloud,
+                            contentDescription = null
+                        )
+                    },
+                    label = {
+                        Text(
+                            if (isLocal) state.selectedDeviceName.ifBlank { s.envLocal } else s.envCloud,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    secondaryLabel = { Text(s.execEnvTitle, maxLines = 1) }
+                )
             }
             item(key = "new") {
                 Button(
