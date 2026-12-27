@@ -47,6 +47,9 @@ internal class ChannelClient(
     private val credLock = Any()
     private val pendingCalls = ConcurrentHashMap<Int, PendingCall>()
     private val pushQueues = ConcurrentHashMap<String, LinkedBlockingQueue<String>>()
+    /** 频道名没匹配上的推送：超时错误里带上频道名，才能区分「订阅频道不对」和「没人回」。 */
+    private val strayChannels = java.util.concurrent.CopyOnWriteArrayList<String>()
+    private val strayFrames = java.util.concurrent.CopyOnWriteArrayList<String>()
 
     private class PendingCall(val latch: CountDownLatch) {
         @Volatile var error: String? = null
@@ -62,6 +65,8 @@ internal class ChannelClient(
         pendingCalls.values.forEach { it.error = "设备通道已重置"; it.latch.countDown() }
         pendingCalls.clear()
         pushQueues.clear()
+        strayChannels.clear()
+        strayFrames.clear()
     }
 
     /** 本机模式读取会话历史。 */
@@ -129,6 +134,8 @@ internal class ChannelClient(
         val replyChannel = "reply:$requestId#$userId"
         val queue = LinkedBlockingQueue<String>()
         pushQueues[replyChannel] = queue
+        strayChannels.clear()
+        strayFrames.clear()
         try {
             call(JSONObject().put("subscribe", JSONObject().put("channel", replyChannel)))
             val payload = JSONObject()
@@ -143,7 +150,23 @@ internal class ChannelClient(
             )
             publish(creds, channel, userId, envelope)
             val raw = queue.poll(REPLY_TIMEOUT_SEC, TimeUnit.SECONDS)
-                ?: throw IllegalStateException("电脑端未响应，请确认电脑上的 WorkBuddy 已开启远程连接")
+            if (raw == null) {
+                // 兜底：频道名不完全匹配但确实收到了本次请求的回包时，按 reply scope 密钥解密。
+                val salvaged = strayFrames.firstOrNull { it.contains(requestId) }?.let { line ->
+                    runCatching {
+                        val env = JSONObject(line).optJSONObject("push")
+                            ?.optJSONObject("pub")?.optJSONObject("data")
+                        env?.let { ChannelEnvelope.open(it, replyChannel, creds.encryptionKeys, creds.signingKeys) }
+                    }.getOrNull()
+                }
+                if (salvaged != null) return salvaged
+                val stray = strayChannels.take(3).joinToString()
+                val hint = if (strayChannels.isEmpty()) "无任何推送"
+                else "收到 ${strayChannels.size} 个未匹配推送：$stray"
+                throw IllegalStateException(
+                    "电脑端未响应 · 已发布到 ${channel.substringBefore(':')}:${channel.substringAfter(':').take(8)} · $hint"
+                )
+            }
             // 连接断开时由 [failAll] 投递错误帧，避免白等满 REPLY_TIMEOUT_SEC。
             if (raw.startsWith("{\"__channelError\"")) {
                 throw IllegalStateException(
@@ -156,6 +179,8 @@ internal class ChannelClient(
             return ChannelEnvelope.open(env, replyChannel, creds.encryptionKeys, creds.signingKeys)
         } finally {
             pushQueues.remove(replyChannel)
+            strayChannels.clear()
+            strayFrames.clear()
         }
     }
 
@@ -235,7 +260,13 @@ internal class ChannelClient(
         val push = frame.optJSONObject("push")
         if (push != null) {
             val channel = push.optString("channel")
-            pushQueues[channel]?.offer(line)
+            val queue = pushQueues[channel]
+            if (queue != null) {
+                queue.offer(line)
+            } else if (strayFrames.size < MAX_STRAY) {
+                strayChannels.add(channel)
+                strayFrames.add(line)
+            }
             return
         }
         // Centrifugo JSON 协议：空帧是服务端 ping，客户端回空帧；显式 ping 命令回 pong。
@@ -315,9 +346,16 @@ internal class ChannelClient(
             conn.setRequestProperty("Authorization", "Bearer ${creds.publishToken}")
             conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
-            if (code !in 200..299) {
-                val detail = conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-                throw IllegalStateException("设备通道发布失败 HTTP $code ${detail.take(160)}")
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            // Centrifugo 把「频道无人订阅 / 权限不足」放在 HTTP 200 的 error 字段里，
+            // 只看状态码会把失败当成发布成功，然后白等到超时。
+            val error = runCatching { JSONObject(text).optJSONObject("error") }.getOrNull()
+            if (code !in 200..299 || error != null) {
+                val reason = error?.optString("message")?.takeIf { it.isNotBlank() }
+                    ?: error?.optInt("code")?.let { "code=$it" }
+                    ?: text.take(160)
+                throw IllegalStateException("设备通道发布失败 HTTP $code $reason")
             }
         } finally {
             conn.disconnect()
@@ -329,5 +367,6 @@ internal class ChannelClient(
         const val CALL_TIMEOUT_SEC = 15L
         const val REPLY_TIMEOUT_SEC = 30L
         const val HISTORY_LIMIT = 50
+        const val MAX_STRAY = 5
     }
 }

@@ -468,6 +468,7 @@ class WorkBuddyCloudClient(private val settings: CloudSettings) {
             .put("userId", uid)
             .put("deviceId", settings.channelDeviceId)
             .put("clientType", CLIENT_TYPE_APP)
+            .put("chSdkVersion", CHANNEL_SDK_VERSION)
             .put("deviceName", settings.channelDeviceName)
             .put("useDefaultScopes", true)
             .put("scopes", JSONArray(scopes))
@@ -1502,6 +1503,8 @@ class WorkBuddyCloudClient(private val settings: CloudSettings) {
         private const val CLIENT_PLATFORM = "web"
         /** 设备通道合法 clientType：desktop / web / miniprogram / app；手表端取 app。 */
         private const val CLIENT_TYPE_APP = "app"
+        /** 与桌面端（chSdkVersion=2.5.2）保持一致，避免服务端按 SDK 版本判定通道能力。 */
+        private const val CHANNEL_SDK_VERSION = "2.5.2"
         private const val CHANNEL_CREDENTIALS_PATH = "/edge-cloud/credentials"
         private const val USAGE_PACK_LIMIT = 100
 
